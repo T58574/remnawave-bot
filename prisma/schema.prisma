@@ -1,0 +1,128 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model User {
+  id              Int       @id @default(autoincrement())
+  telegramId      BigInt    @unique
+  username        String?
+  rwUuid          String?   @unique // UUID в Remnawave
+  subscriptionUrl String?   // Subscription URL from Remnawave
+  referralCode    String?   @unique // User's referral code
+  platform        String?   // ios, android, other
+
+  // Pending payment
+  pendingPaymentPlan   String? // month, quarter, month_discount
+  pendingPaymentAmount Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  subscription     Subscription?
+  referrals        Referral[]        @relation("Referrer")
+  referredBy       Referral?         @relation("Referred")
+  payments         Payment[]
+  yooKassaPayments YooKassaPayment[]
+}
+
+model Subscription {
+  id        Int      @id @default(autoincrement())
+  userId    Int      @unique
+  user      User     @relation(fields: [userId], references: [id])
+  status    String   @default("trial") // trial, active, expired, cancelled
+  expiresAt DateTime
+
+  // Traffic notification tracking (reset on subscription renewal)
+  trafficWarningAt   DateTime? // when 80% usage warning was sent
+  trafficExhaustedAt DateTime? // when 100% exhaustion notification was sent
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Referral {
+  id         Int      @id @default(autoincrement())
+  referrerId Int
+  referrer   User     @relation("Referrer", fields: [referrerId], references: [id])
+  referredId Int      @unique
+  referred   User     @relation("Referred", fields: [referredId], references: [id])
+  createdAt  DateTime @default(now())
+}
+
+model Payment {
+  id             Int       @id @default(autoincrement())
+  userId         Int
+  user           User      @relation(fields: [userId], references: [id])
+  amount         Int                                // сумма в рублях
+  plan           String                             // month, quarter, month_discount
+  status         String    @default("pending")      // pending, processing, confirmed, rejected
+  paymentMethod  String    @default("sbp")          // sbp, yookassa
+  idempotencyKey String?   @unique                  // {telegramId}_{plan}_{YYYYMMDD} — защита от дублей
+  confirmedAt    DateTime?
+  createdAt      DateTime  @default(now())
+}
+
+// YooKassa платежи — отдельная таблица для polling и tracking
+model YooKassaPayment {
+  id              Int       @id @default(autoincrement())
+  paymentId       String    @unique                 // UUID от YooKassa API
+  userId          Int
+  user            User      @relation(fields: [userId], references: [id])
+
+  amount          Int                               // сумма в рублях
+  plan            String                            // start_month, plus_quarter, etc
+  status          String    @default("pending")     // pending, succeeded, canceled
+
+  idempotencyKey  String    @unique                 // {telegramId}_{plan}_{timestamp}
+  confirmationUrl String?                           // URL для редиректа на оплату
+
+  paidAt          DateTime?                         // когда YooKassa подтвердила
+  canceledAt      DateTime?
+  cancelReason    String?
+
+  lastCheckedAt   DateTime?                         // для polling
+  checkAttempts   Int       @default(0)
+
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId])
+}
+
+// Очередь отложенных операций синхронизации с Remnawave
+// Используется когда API недоступен — retry worker подберёт позже
+model PendingSync {
+  id          Int      @id @default(autoincrement())
+  operation   String   // "update_expiry" | "referral_bonus"
+  targetUuid  String   // rwUuid пользователя которому нужно обновить
+  payload     String   // JSON с данными операции (expireAt, bonusDays, etc)
+  attempts    Int      @default(0)
+  maxAttempts Int      @default(5)
+  lastError   String?
+  status      String   @default("pending") // pending, processing, completed, failed
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([status, createdAt])
+}
+
+// Лог подозрительных реферальных операций для ручной проверки
+model AbuseLog {
+  id             Int      @id @default(autoincrement())
+  referrerId     Int
+  referredId     Int
+  reason         String   // "shared_hwid", "rate_limit", etc
+  details        String?  // JSON с деталями (sharedHwids, etc)
+  actionTaken    String   @default("flagged") // flagged, blocked, allowed
+  reviewedBy     BigInt?  // telegramId админа который проверил
+  reviewedAt     DateTime?
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt])
+}
